@@ -7,7 +7,7 @@ Standard library only. API calls follow github.com/majd-abed/lidl-auto-refill
 Config via environment (or ~/.lidl-refill.env, read automatically):
   LIDL_USER, LIDL_PASS     login (phone number, password)
   LIDL_DRY_RUN=1           only log what would happen (default)
-  LIDL_THRESHOLD=0.3       refill below this many GB
+  LIDL_THRESHOLD=0.5       refill below this many GB
   LIDL_OFFER_ID=CCS_92061  tariff option id of the FREE 1 GB refill
   LIDL_VERBOSE=1           log every check
 """
@@ -40,9 +40,9 @@ FALLBACK_CLIENT = ("lidl", "lidl")  # published in the portal bundle, seen 2026-
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 
 LOGIN_BACKOFF = 30 * 60      # after a failed login
-REFILL_SETTLE = 3 * 60       # Lidl may answer HTTP 500 yet apply the refill
+REFILL_SETTLE = 90           # Lidl may answer HTTP 500 yet apply the refill
 REFILL_MAX_FAILS = 3         # unconfirmed refills in a row before pausing
-REFILL_FAIL_PAUSE = 60 * 60
+REFILL_FAIL_PAUSE = 15 * 60
 DRY_LOG_INTERVAL = 10 * 60
 
 CONSUMPTIONS_QUERY = """query consumptions {
@@ -215,6 +215,7 @@ def graphql(state, operation, query, variables):
 
 
 def remaining_gb(state):
+    """Return (total GB left, GB consumed in the refill bucket or None)."""
     for attempt in range(2):
         try:
             status, payload = graphql(state, "consumptions", CONSUMPTIONS_QUERY, {})
@@ -227,7 +228,7 @@ def remaining_gb(state):
         raise RuntimeError(f"Verbrauchsabfrage fehlgeschlagen (HTTP {status})")
     rows = payload["data"]["consumptions"]["consumptionsForUnit"]
     now = datetime.now(timezone.utc)
-    total, found = 0.0, False
+    total, found, refill_used = 0.0, False, None
     for row in rows:
         # DATA = tariff bundle, REFILLABLE_DATA = the refill bucket; both count.
         if row.get("type") not in ("DATA", "REFILLABLE_DATA"):
@@ -239,46 +240,64 @@ def remaining_gb(state):
                     continue
             except ValueError:
                 pass
-        left = float(row.get("left") or 0)
-        unit = (row.get("unit") or "GB").upper()
-        total += left / 1024 if unit == "MB" else left
+        scale = 1 / 1024 if (row.get("unit") or "GB").upper() == "MB" else 1
+        total += float(row.get("left") or 0) * scale
         found = True
+        if row.get("type") == "REFILLABLE_DATA":
+            refill_used = (refill_used or 0) + float(row.get("consumed") or 0) * scale
     if not found:
         raise RuntimeError("Keine gültigen Datenvolumen-Einträge (Periodenwechsel?) – warte")
-    return total
+    return total, refill_used
+
+
+def to_number(value):
+    """0 / 0.0 / "0" / "0,00 €" / "0.00 EUR" -> 0.0; None if no number."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    m = re.search(r"-?\d+(?:[.,]\d+)?", str(value or ""))
+    return float(m.group().replace(",", ".")) if m else None
 
 
 OPTIONS_QUERY = """query tariffOptions { tariffoptions { bookableTariffoptions {
   bookableTariffoptions { tariffoptionId name price formattedPrice } } } }"""
 
 
-def offer_is_free(state, offer_id):
-    """Only book if the portal currently lists this option at 0.00 EUR."""
-    status, payload = graphql(state, "tariffOptions", OPTIONS_QUERY, {})
+def offer_price_check(state, offer_id):
+    """Block only if the portal lists this option with a price above zero.
+
+    The id is the captured free refill. The option list is just a safety net, so an
+    unreadable list or an option missing from it does not stop the refill
+    (that used to block every refill)."""
     try:
+        status, payload = graphql(state, "tariffOptions", OPTIONS_QUERY, {})
         options = payload["data"]["tariffoptions"]["bookableTariffoptions"]["bookableTariffoptions"]
-    except (TypeError, KeyError):
-        return None, f"Optionsliste nicht lesbar (HTTP {status})"  # transient, retry next run
+    except (AuthRejected, TypeError, KeyError):
+        return True, "Optionsliste nicht lesbar"
     for o in options or []:
         if o.get("tariffoptionId") == offer_id:
-            price = o.get("price")
-            free = (isinstance(price, (int, float)) and price == 0) or str(o.get("formattedPrice", "")).startswith("0.00")
-            return free, f"{o.get('name')} kostet {o.get('formattedPrice') or price}"
-    return False, f"{offer_id} ist derzeit nicht buchbar"
+            price = to_number(o.get("price"))
+            if price is None:
+                price = to_number(o.get("formattedPrice"))
+            info = f"{o.get('name')}: {o.get('formattedPrice') or o.get('price')}"
+            return price is None or price == 0, info
+    return True, f"{offer_id} nicht in der Optionsliste"
 
 
 def book_refill(state, offer_id):
     status, payload = graphql(state, "bookTariffOptionsDirect", REFILL_MUTATION,
                               {"bookTariffoptionsDirectInput": {"bookTariffoptions": [{"tariffoptionId": offer_id}]}})
-    ok = bool(payload and (payload.get("data") or {}).get("bookTariffoptionsDirect", {}).get("success"))
-    return status, ok
+    # On errors Lidl sends {"data": {"bookTariffoptionsDirect": null}} – must not crash here.
+    result = ((payload or {}).get("data") or {}).get("bookTariffoptionsDirect") or {}
+    return status, bool(result.get("success"))
 
 
 def run():
     load_env_file()
     dry = os.environ.get("LIDL_DRY_RUN", "1").strip() not in ("0", "false", "no")
     verbose = os.environ.get("LIDL_VERBOSE", "0").strip() in ("1", "true", "yes")
-    threshold = float(os.environ.get("LIDL_THRESHOLD", "0.3"))
+    threshold = float(os.environ.get("LIDL_THRESHOLD", "0.5"))
     offer_id = os.environ.get("LIDL_OFFER_ID", "CCS_92061").strip()
     interactive = sys.stdout.isatty()
 
@@ -291,7 +310,7 @@ def run():
 
     try:
         ensure_token(state)
-        gb = remaining_gb(state)
+        gb, refill_used = remaining_gb(state)
     except LoginError as e:
         state["login_blocked_until"] = now + LOGIN_BACKOFF
         for k in ("access_token", "refresh_token", "expires_at"):
@@ -308,10 +327,15 @@ def run():
     if verbose or interactive:
         log(f"{gb:.2f} GB übrig" + (" (Testmodus)" if dry else ""))
 
-    # Follow up on a refill sent earlier.
+    # Follow up on a refill sent earlier. The refill tops the bucket up TO 1 GB, so under
+    # heavy use the total may rise only a little: also accept a reset of the bucket's
+    # "consumed" counter as proof.
     pending = state.get("pending")
     if pending:
-        if gb >= pending["gb_before"] + 0.5:
+        used_before = pending.get("refill_used")
+        confirmed = gb > pending["gb_before"] + 0.05 or (
+            used_before is not None and refill_used is not None and refill_used < used_before - 0.05)
+        if confirmed:
             log(f"Nachbuchung bestätigt: {pending['gb_before']:.2f} → {gb:.2f} GB")
             state.pop("pending")
             state["refill_fails"] = 0
@@ -325,28 +349,37 @@ def run():
             if state["refill_fails"] >= REFILL_MAX_FAILS:
                 state["refill_paused_until"] = now + REFILL_FAIL_PAUSE
                 state["refill_fails"] = 0
-                log("Nachbuchen pausiert für 60 min – im Kundenkonto prüfen, ob die Option noch verfügbar ist")
+                log("FEHLER: 3 Nachbuchungen ohne Wirkung – Pause 15 min. "
+                    "Im Kundenkonto prüfen, ob die Option noch verfügbar ist.")
 
     if gb < threshold and not state.get("pending") and state.get("refill_paused_until", 0) <= now:
         if dry:
             if now - state.get("dry_logged_at", 0) >= DRY_LOG_INTERVAL:
-                log(f"{gb:.2f} GB < {threshold} GB – würde jetzt nachbuchen ({offer_id}). Testmodus aktiv.")
+                log(f"TESTMODUS: {gb:.2f} GB < {threshold} GB – würde jetzt nachbuchen ({offer_id}). "
+                    "Repository-Variable LIDL_DRY_RUN löschen oder auf 0 setzen.")
                 state["dry_logged_at"] = now
         else:
-            free, info = offer_is_free(state, offer_id)
-            if free is None:
-                log(f"Nachbuchung verschoben: {info}. Neuer Versuch beim nächsten Lauf.")
+            try:
+                allowed, info = offer_price_check(state, offer_id)
+                if not allowed:
+                    state["refill_paused_until"] = now + 60 * 60
+                    log(f"FEHLER: NICHT gebucht, Option kostet Geld ({info}). Pause 60 min.")
+                    save_state(state)
+                    return 1
+                # Remember first, then send: a crash afterwards must not book twice.
+                state["pending"] = {"at": now, "gb_before": gb, "refill_used": refill_used}
+                save_state(state)
+                status, ok = book_refill(state, offer_id)
+            except Exception as e:
+                log(f"FEHLER beim Nachbuchen: {e!r}")
                 save_state(state)
                 return 1
-            if not free:
-                state["refill_paused_until"] = now + REFILL_FAIL_PAUSE
-                log(f"NICHT gebucht: {info}. Pause 60 min – Option im Kundenkonto prüfen.")
-                save_state(state)
-                return 1
-            status, ok = book_refill(state, offer_id)
-            state["pending"] = {"at": now, "gb_before": gb}
-            log(f"{gb:.2f} GB < {threshold} GB – Nachbuchung gesendet ({offer_id}): HTTP {status}, "
-                f"{'success' if ok else 'keine Bestätigung, prüfe in 3 min'}")
+            if ok:  # Lidl confirmed it; no need to wait before the next refill
+                state.pop("pending")
+                state["refill_fails"] = 0
+            log(f"{gb:.2f} GB < {threshold} GB – Nachbuchung gesendet: HTTP {status}, "
+                f"{'bestätigt' if ok else 'ohne Bestätigung, prüfe beim nächsten Check'}"
+                + (f" ({info})" if "nicht" in info else ""))
 
     save_state(state)
     return 0
