@@ -1,66 +1,129 @@
 name: lidl-refill
 
+# One long job checks every ~45 s for about 5.5 hours, then starts its successor itself.
+# GitHub's own schedule is far too unreliable for this (often only a few runs per day),
+# so it only serves as a watchdog that restarts the chain if it ever breaks.
 on:
   schedule:
-    - cron: "*/5 * * * *"   # GitHub's minimum; runs are often a few minutes late
+    - cron: "7,37 * * * *"
   workflow_dispatch:
-
-concurrency:
-  group: lidl-refill
-  cancel-in-progress: false
+    inputs:
+      chained:
+        description: "Started by the previous run (internal)"
+        default: "false"
 
 permissions:
   contents: read
-  actions: write   # keep-alive: re-enable the schedule (GitHub disables it after 60 idle days)
+  actions: write   # start the next run, keep the schedule enabled
+
+env:
+  LOOP_MINUTES: 330          # job limit is 360 min
+  CHECK_INTERVAL: 45         # seconds between checks
+  GH_TOKEN: ${{ github.token }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 355
     env:
       LIDL_STATE_DIR: ${{ github.workspace }}/state
     steps:
+      # Watchdog runs exit within seconds while a loop is already active.
+      # A chained run waits for its predecessor, which is still finishing its last steps.
+      - name: Already running?
+        id: guard
+        env:
+          CHAINED: ${{ inputs.chained || 'false' }}
+        run: |
+          older() {
+            gh run list -R "$GITHUB_REPOSITORY" --workflow refill.yml --limit 20 \
+              --json databaseId,status \
+              --jq "[.[] | select(.status != \"completed\" and .databaseId < $GITHUB_RUN_ID)] | length"
+          }
+          tries=1; [ "$CHAINED" = "true" ] && tries=20
+          for i in $(seq "$tries"); do
+            n=$(older); [ "$n" = "0" ] && exit 0
+            [ "$i" -lt "$tries" ] && sleep 15
+          done
+          echo "Es läuft bereits ein Check ($n), dieser Lauf endet."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
+        if: steps.guard.outputs.skip != 'true'
 
       # Tokens, login back-off and pending refills persist between runs, encrypted.
       - name: Restore state
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/cache/restore@v6
         with:
           path: state.enc
           key: lidl-state-${{ github.run_id }}
           restore-keys: lidl-state-
 
-      - name: Check allowance / refill
+      - name: Check allowance / refill (loop)
+        id: loop
+        if: steps.guard.outputs.skip != 'true'
         env:
           LIDL_USER: ${{ secrets.LIDL_USER }}
           LIDL_PASS: ${{ secrets.LIDL_PASS }}
           STATE_KEY: ${{ secrets.STATE_KEY }}
           LIDL_DRY_RUN: ${{ vars.LIDL_DRY_RUN || '0' }}
           LIDL_VERBOSE: ${{ vars.LIDL_VERBOSE || '0' }}
+          LIDL_THRESHOLD: ${{ vars.LIDL_THRESHOLD || '0.5' }}
         run: |
           mkdir -p "$LIDL_STATE_DIR"
           if [ -f state.enc ]; then
             openssl enc -d -aes-256-cbc -pbkdf2 -pass env:STATE_KEY -in state.enc \
               -out "$LIDL_STATE_DIR/.lidl-refill-state.json" || echo "State unlesbar, starte neu"
           fi
-          # Two checks per run, 2 minutes apart, to bridge GitHub's schedule gaps.
-          python3 lidl_refill.py || true
-          sleep 120
-          python3 lidl_refill.py || true
-          if [ -f "$LIDL_STATE_DIR/.lidl-refill-state.json" ]; then
-            openssl enc -aes-256-cbc -pbkdf2 -pass env:STATE_KEY \
-              -in "$LIDL_STATE_DIR/.lidl-refill-state.json" -out state.enc
+          if [ "$LIDL_DRY_RUN" != "0" ]; then
+            echo "::warning::Testmodus aktiv (Variable LIDL_DRY_RUN=$LIDL_DRY_RUN) – es wird NICHT nachgebucht."
           fi
+          save() {
+            [ -f "$LIDL_STATE_DIR/.lidl-refill-state.json" ] && openssl enc -aes-256-cbc -pbkdf2 \
+              -pass env:STATE_KEY -in "$LIDL_STATE_DIR/.lidl-refill-state.json" -out state.enc
+          }
+          trap save EXIT
+          end=$((SECONDS + LOOP_MINUTES * 60)); checks=0; fails=0
+          while [ $SECONDS -lt $end ]; do
+            before=$(wc -l < run.log 2>/dev/null || echo 0)
+            if python3 lidl_refill.py >> run.log 2>&1; then :; else fails=$((fails+1)); fi
+            checks=$((checks+1))
+            tail -n +$((before + 1)) run.log    # show new lines live in the job log
+            sleep "$CHECK_INTERVAL"
+          done
+          echo "minutes=$((SECONDS / 60))" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Lidl Refill: $checks Checks, $fails mit Fehler"
+            echo '```'
+            grep -E "Nachbuchung|FEHLER|WARNUNG|TESTMODUS|Login" run.log | tail -n 40 || echo "Keine Ereignisse"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "fails=$fails" >> "$GITHUB_OUTPUT"
 
       - name: Save state
-        if: always() && hashFiles('state.enc') != ''
+        if: always() && steps.guard.outputs.skip != 'true' && hashFiles('state.enc') != ''
         uses: actions/cache/save@v6
         with:
           path: state.enc
           key: lidl-state-${{ github.run_id }}-${{ github.run_attempt }}
 
+      # Chain: start the next loop. Only after a long run, so a broken script
+      # can never cause a rapid run storm.
+      - name: Start next run
+        if: ${{ !cancelled() && steps.guard.outputs.skip != 'true' && steps.loop.outputs.minutes >= 60 }}
+        run: gh workflow run refill.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chained=true
+
       - name: Keep schedule alive
-        if: github.event_name == 'schedule'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/refill.yml/enable" || true
+        if: ${{ !cancelled() && steps.guard.outputs.skip != 'true' }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/refill.yml/enable" || true
+
+      # Red X in the Actions list when something went wrong, details in the run summary.
+      - name: Report
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          if grep -q "FEHLER" run.log 2>/dev/null; then
+            echo "::error::Es gab Fehler – Details in der Zusammenfassung dieses Laufs."
+            grep "FEHLER" run.log | tail -n 5
+            exit 1
+          fi
