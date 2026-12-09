@@ -228,32 +228,43 @@ def remaining_gb(state):
         raise RuntimeError(f"Verbrauchsabfrage fehlgeschlagen (HTTP {status})")
     rows = payload["data"]["consumptions"]["consumptionsForUnit"]
     now = datetime.now(timezone.utc)
-    total, found, refill_used = 0.0, False, None
-    for row in rows:
-        # DATA = tariff bundle, REFILLABLE_DATA = the refill bucket; both count.
-        if row.get("type") not in ("DATA", "REFILLABLE_DATA"):
-            continue
+    data_rows = [r for r in rows if r.get("type") in ("DATA", "REFILLABLE_DATA")]
+
+    def expired(row):
         exp = row.get("expirationDate")
-        if exp:
-            try:
-                exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
-                if len(str(exp)) <= 10:          # date only: valid through that day
-                    exp_dt += timedelta(days=1)
-                if exp_dt.tzinfo is None:        # Lidl works in German time
-                    exp_dt = exp_dt.replace(tzinfo=timezone(timedelta(hours=1)))
-                if exp_dt <= now:
-                    continue
-            except (ValueError, TypeError):
-                pass
+        if not exp:
+            return False
+        try:
+            exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+            if len(str(exp)) <= 10:          # date only: valid through that day
+                exp_dt += timedelta(days=1)
+            if exp_dt.tzinfo is None:        # Lidl works in German time
+                exp_dt = exp_dt.replace(tzinfo=timezone(timedelta(hours=1)))
+            return exp_dt <= now
+        except (ValueError, TypeError):
+            return False
+
+    current = [r for r in data_rows if not expired(r)]
+    if data_rows and not current:
+        # Seen 2026-12-09: after the period change Lidl kept showing the OLD expiry date
+        # on the live entries (a fresh manual refill read 0.98/1 GB "until yesterday").
+        # So when everything looks expired, the entries are still the current ones.
+        current = data_rows
+        if time.time() - state.get("stale_dates_logged_at", 0) >= 6 * 3600:
+            log("Hinweis: Lidl zeigt nur abgelaufene Datumsangaben – werte die Einträge trotzdem aus")
+            state["stale_dates_logged_at"] = time.time()
+
+    total, found, refill_used = 0.0, False, None
+    for row in current:
+        # DATA = tariff bundle, REFILLABLE_DATA = the refill bucket; both count.
         scale = 1 / 1024 if (row.get("unit") or "GB").upper() == "MB" else 1
         total += float(row.get("left") or 0) * scale
         found = True
         if row.get("type") == "REFILLABLE_DATA":
             refill_used = (refill_used or 0) + float(row.get("consumed") or 0) * scale
     if not found:
-        # Seen at the start of a new billing period (midnight): the old refill bucket
-        # has expired and a new one only appears once a refill is booked. Waiting here
-        # deadlocks, so treat it as 0 GB and let the refill create the new bucket.
+        # No data entries at all. Waiting here deadlocked once, so treat it as 0 GB,
+        # but book at most every 30 min (see run()) and log what Lidl sent.
         summary = "; ".join(
             f"{r.get('type')} {r.get('left')}/{r.get('max')} {r.get('unit')} bis {r.get('expirationDate')}"
             for r in rows) or "keine Einträge"
