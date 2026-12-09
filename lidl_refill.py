@@ -21,7 +21,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -236,9 +236,14 @@ def remaining_gb(state):
         exp = row.get("expirationDate")
         if exp:
             try:
-                if datetime.fromisoformat(exp.replace("Z", "+00:00")) <= now:
+                exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+                if len(str(exp)) <= 10:          # date only: valid through that day
+                    exp_dt += timedelta(days=1)
+                if exp_dt.tzinfo is None:        # Lidl works in German time
+                    exp_dt = exp_dt.replace(tzinfo=timezone(timedelta(hours=1)))
+                if exp_dt <= now:
                     continue
-            except ValueError:
+            except (ValueError, TypeError):
                 pass
         scale = 1 / 1024 if (row.get("unit") or "GB").upper() == "MB" else 1
         total += float(row.get("left") or 0) * scale
@@ -246,7 +251,18 @@ def remaining_gb(state):
         if row.get("type") == "REFILLABLE_DATA":
             refill_used = (refill_used or 0) + float(row.get("consumed") or 0) * scale
     if not found:
-        raise RuntimeError("Keine gültigen Datenvolumen-Einträge (Periodenwechsel?) – warte")
+        # Seen at the start of a new billing period (midnight): the old refill bucket
+        # has expired and a new one only appears once a refill is booked. Waiting here
+        # deadlocks, so treat it as 0 GB and let the refill create the new bucket.
+        summary = "; ".join(
+            f"{r.get('type')} {r.get('left')}/{r.get('max')} {r.get('unit')} bis {r.get('expirationDate')}"
+            for r in rows) or "keine Einträge"
+        if time.time() - state.get("no_rows_logged_at", 0) >= 30 * 60:
+            log(f"Kein gültiges Datenvolumen erkannt (neue Abrechnungsperiode?). Einträge: {summary}")
+            state["no_rows_logged_at"] = time.time()
+        state["no_rows"] = True
+        return 0.0, None
+    state.pop("no_rows", None)
     return total, refill_used
 
 
@@ -332,6 +348,8 @@ def run():
     # "consumed" counter as proof.
     pending = state.get("pending")
     if pending:
+        if "gb_before" not in pending:
+            pending["gb_before"] = 0.0
         used_before = pending.get("refill_used")
         confirmed = gb > pending["gb_before"] + 0.05 or (
             used_before is not None and refill_used is not None and refill_used < used_before - 0.05)
@@ -352,7 +370,14 @@ def run():
                 log("FEHLER: 3 Nachbuchungen ohne Wirkung – Pause 15 min. "
                     "Im Kundenkonto prüfen, ob die Option noch verfügbar ist.")
 
-    if gb < threshold and not state.get("pending") and state.get("refill_paused_until", 0) <= now:
+    # Lidl's volume display lags behind a confirmed refill; don't book twice in a row.
+    recently_refilled = now - state.get("last_refill_ok", 0) < 120
+    # Without readable volume entries, book at most once per 30 min: enough to open a
+    # new period, but no endless refills if Lidl changed its data format.
+    if state.get("no_rows") and now - state.get("no_rows_refill_at", 0) < 30 * 60:
+        recently_refilled = True
+    if (gb < threshold and not state.get("pending") and not recently_refilled
+            and state.get("refill_paused_until", 0) <= now):
         if dry:
             if now - state.get("dry_logged_at", 0) >= DRY_LOG_INTERVAL:
                 log(f"TESTMODUS: {gb:.2f} GB < {threshold} GB – würde jetzt nachbuchen ({offer_id}). "
@@ -368,15 +393,18 @@ def run():
                     return 1
                 # Remember first, then send: a crash afterwards must not book twice.
                 state["pending"] = {"at": now, "gb_before": gb, "refill_used": refill_used}
+                if state.get("no_rows"):
+                    state["no_rows_refill_at"] = now
                 save_state(state)
                 status, ok = book_refill(state, offer_id)
             except Exception as e:
                 log(f"FEHLER beim Nachbuchen: {e!r}")
                 save_state(state)
                 return 1
-            if ok:  # Lidl confirmed it; no need to wait before the next refill
+            if ok:  # Lidl confirmed it
                 state.pop("pending")
                 state["refill_fails"] = 0
+                state["last_refill_ok"] = now
             log(f"{gb:.2f} GB < {threshold} GB – Nachbuchung gesendet: HTTP {status}, "
                 f"{'bestätigt' if ok else 'ohne Bestätigung, prüfe beim nächsten Check'}"
                 + (f" ({info})" if "nicht" in info else ""))
